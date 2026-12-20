@@ -1,10 +1,10 @@
 # Legend Cut — مونتاج كامل بالذكاء الاصطناعي (ويندوز) — من عائلة Legend
-import os, sys, re, json, time, queue, shutil, bisect, hashlib, tempfile, threading, subprocess, importlib, importlib.util, site, webbrowser
+import os, sys, re, glob, json, time, queue, shutil, bisect, hashlib, tempfile, threading, subprocess, importlib, importlib.util, site, webbrowser
 import urllib.request
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
-VERSION = "1.0.1"; REPO = "MATRIX5578/legend-cut"
+VERSION = "1.1.0"; REPO = "MATRIX5578/legend-cut"
 FROZEN = getattr(sys, "frozen", False)                       # True لما يشتغل كـ exe
 RES = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
 for _s in ("stdout", "stderr"):                               # exe بدون كونسول: نمنع كراش الطباعة
@@ -17,6 +17,8 @@ HOME = os.path.join(os.path.expanduser("~"), ".legend_cut"); os.makedirs(HOME, e
 NOWIN = 0x08000000 if os.name == "nt" else 0
 DEPS = [("imageio_ffmpeg", "imageio-ffmpeg"), ("tkinterdnd2", "tkinterdnd2")]   # خفيفة، قبل الفتح
 HEAVY = [("faster_whisper", "faster-whisper")]                                       # ثقيلة، بالخلفية
+PREV_H = 540                                                  # دقة نسخة المعاينة الخفيفة (الضلع الأقصر)
+CPU_T = max(4, (os.cpu_count() or 8) // 2)                    # أنوية المعالج للسماع لو ما فيه كرت شاشة
 
 SYS_AUTO = """انت مونتير محترف لفيديوهات يوتيوب وسوشال ميديا. عندك تفريغ مقطع بالتوقيت (ثواني من الفيديو الأصلي).
 رجّع JSON فقط بدون أي كلام ثاني بهالشكل:
@@ -79,6 +81,71 @@ def has_ass():
         _ASS = bool(re.search(r"\sass\s", r.stdout))
     return _ASS
 
+_NV = None
+def nvenc():                                                  # كرت NVIDIA يقدر يرمّز؟ نجربه فعلياً مرة وحدة
+    global _NV
+    if _NV is None:
+        try: _NV = subprocess.run([FF(), "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=256x256:r=30:d=0.2",
+                                   "-c:v", "h264_nvenc", "-f", "null", "-"], capture_output=True, creationflags=NOWIN, timeout=60).returncode == 0
+        except Exception: _NV = False
+    return _NV
+
+_FCS = None
+def fc_opt():                                                 # ffmpeg 7+ يقرا ملف الفلاتر بـ -/filter_complex، و-filter_complex_script انشال من الجديد
+    global _FCS
+    if _FCS is None:
+        try: v = subprocess.run([FF(), "-hide_banner", "-version"], capture_output=True, text=True, errors="ignore", creationflags=NOWIN).stdout
+        except Exception: v = ""
+        m = re.search(r"version\s+n?(\d+)\.", v)
+        _FCS = "-filter_complex_script" if m and int(m[1]) < 7 else "-/filter_complex"
+    return _FCS
+
+def venc(nv, final):                                          # إعدادات الترميز: كرت الشاشة (NVENC) أو المعالج
+    if nv: return ["-c:v", "h264_nvenc", "-preset", "p5" if final else "p1", "-rc", "vbr", "-cq", "21" if final else "30", "-b:v", "0", "-pix_fmt", "yuv420p"]
+    return ["-c:v", "libx264", "-preset", "veryfast" if final else "ultrafast", "-crf", "20" if final else "30", "-pix_fmt", "yuv420p"]
+
+def prox_dims(meta):                                          # مقاس المعاينة: الضلع الأقصر 540 ونفس النسبة
+    w, h = meta["w"], meta["h"]
+    if min(w, h) <= PREV_H: return w, h
+    k = PREV_H / min(w, h); return int(w * k) // 2 * 2, int(h * k) // 2 * 2
+
+def ff_run(cmd, total, cb, cwd=None):                         # يشغل ffmpeg ويقرا التقدم، ويرجع (نجح؟, آخر الأخطاء)
+    fd, lp = tempfile.mkstemp(prefix="lcut_", suffix=".log"); os.close(fd)
+    with open(lp, "w", encoding="utf-8", errors="ignore") as log:
+        p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=log, text=True, errors="ignore", creationflags=NOWIN)
+        for line in p.stdout:
+            if line.startswith("out_time_ms=") and line[12:].strip().isdigit(): cb(min(100, int(line[12:]) / 1e6 / (total or 1) * 100))
+        p.wait()
+    err = open(lp, encoding="utf-8", errors="ignore").read()[-500:]
+    try: os.remove(lp)
+    except OSError: pass
+    return p.returncode == 0, err
+
+def make_proxy(src, meta, dst, cb):
+    """نسخة خفيفة (540p/30) نعدل ونعاين عليها بدل الـ4K — تنقرا مرة وحدة بس، وكرت الشاشة يفكها ويرمزها لو موجود"""
+    if os.path.exists(dst): return dst
+    pw, ph = prox_dims(meta); part = f"{dst}.{int(time.time() * 1000)}.part"; nv = nvenc()
+    io = ["-map", "0:v:0", "-map", "0:a:0?", "-r", "30", "-g", "30", "-c:a", "aac", "-b:a", "128k", "-ac", "2",
+          "-progress", "pipe:1", "-nostats", "-f", "mp4", part]
+    tries = []
+    if nv:   # كل شي داخل كرت الشاشة: فك + تصغير + ترميز
+        tries.append(["-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-i", src, "-vf", f"scale_cuda={pw}:{ph}:format=nv12", *venc(True, False)])
+    tries.append(["-hwaccel", "auto", "-i", src, "-vf", f"scale={pw}:{ph}:flags=fast_bilinear,format=yuv420p", *venc(nv, False)])
+    tries.append(["-i", src, "-vf", f"scale={pw}:{ph}:flags=fast_bilinear,format=yuv420p", *venc(False, False)])
+    err = ""
+    for t in tries:
+        ok, err = ff_run([FF(), "-y", "-hide_banner", "-nostdin", *t, *io], meta["dur"], cb)
+        if ok: os.replace(part, dst); return dst
+    try: os.remove(part)
+    except OSError: pass
+    raise RuntimeError("ما قدرت أجهز نسخة المعاينة:\n" + err)
+
+def keep_recent(folder, n):                                   # ننظف الملفات القديمة ونخلي آخر n
+    fs = sorted(glob.glob(os.path.join(folder, "*.mp4")), key=os.path.getmtime)
+    for f in fs[:-n]:
+        try: os.remove(f)
+        except OSError: pass
+
 def claude_exe():
     p = shutil.which("claude")
     if p: return p
@@ -135,18 +202,55 @@ def load_audio(src):                                          # نقرا الص�
     a = np.fromfile(raw, np.float32); shutil.rmtree(os.path.dirname(raw), ignore_errors=True)
     return a
 
-def transcribe(src, model, cb):
+def cuda_dirs():                                              # نضيف مكتبات CUDA (cuBLAS/cuDNN) لو موجودة بالجهاز
+    ds = [os.path.join(HOME, "cuda")]
+    if os.environ.get("CUDA_PATH"): ds.append(os.path.join(os.environ["CUDA_PATH"], "bin"))
+    try: sps = site.getsitepackages() + [site.getusersitepackages()]
+    except Exception: sps = []
+    for sp in sps: ds += glob.glob(os.path.join(sp, "nvidia", "*", "bin"))
+    for d in ds:
+        if not os.path.isdir(d) or d in os.environ.get("PATH", ""): continue
+        os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
+        if hasattr(os, "add_dll_directory"):
+            try: os.add_dll_directory(d)
+            except OSError: pass
+
+def cudacheck(path):                                          # يشتغل كعملية منفصلة: لو مكتبات CUDA ناقصة يطيح هو، مو البرنامج
+    try:
+        cuda_dirs(); import numpy as np; from faster_whisper import WhisperModel
+        segs, _ = WhisperModel(path, device="cuda", compute_type="float16").transcribe(np.zeros(32000, np.float32), word_timestamps=True)
+        list(segs); os._exit(0)
+    except BaseException: os._exit(1)
+
+def gpu_whisper_ok(path):
+    try:
+        import ctranslate2
+        if ctranslate2.get_cuda_device_count() < 1: return False
+    except Exception: return False
+    cmd = [sys.executable, *([] if FROZEN else [os.path.abspath(__file__)]), "--cudacheck", path]
+    try: return subprocess.run(cmd, capture_output=True, creationflags=NOWIN, timeout=300).returncode == 0
+    except Exception: return False
+
+def transcribe(src, model, cb, st=lambda t: None):
+    cuda_dirs()
     from faster_whisper import WhisperModel
-    audio = load_audio(src)
+    from faster_whisper.utils import download_model
+    st("⬇ أجهز نموذج السماع (أول مرة بس)..."); path = download_model(model)
+    st("🎧 أطلّع صوت المقطع..."); audio = load_audio(src)
     def run(dev, ct):
-        m = WhisperModel(model, device=dev, compute_type=ct)
+        m = WhisperModel(path, device=dev, compute_type=ct, cpu_threads=CPU_T)
         segs, info = m.transcribe(audio, word_timestamps=True, vad_filter=True); words = []
         for s in segs:
             words += [[round(w.start, 2), round(w.end, 2), w.word.strip()] for w in (s.words or [])]
             cb(min(99, int(s.end / max(info.duration, 1) * 100)))
         return words
-    try: return run("cuda", "float16")          # كرت شاشة NVIDIA = أسرع
-    except Exception: return run("cpu", "int8")
+    st("🔎 أشيك على كرت الشاشة...")
+    if gpu_whisper_ok(path):                    # كرت شاشة NVIDIA جاهز = أسرع بكثير
+        st("🎧 أسمع المقطع وأفرّغه ⚡ على كرت الشاشة")
+        try: return run("cuda", "float16")
+        except Exception: pass
+    st("🎧 أسمع المقطع وأفرّغه (على المعالج)")
+    return run("cpu", "int8")
 
 def lines_of(words):
     L, cur = [], []
@@ -232,7 +336,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
         ev.append(f"Dialogue: 1,{ass_t(a)},{ass_t(a+d)},Title,,0,0,0,,{{\\an{an}\\fad(220,260)\\fscx65\\fscy65\\blur4\\t(0,280,\\fscx100\\fscy100\\blur0)}}{esc(t['text'])}")
     return "\n".join(ev) + "\n"
 
-def render(src, plan, meta, words, out, cb):
+def render(src, plan, meta, words, out, cb, final=True):
     keep = plan["keep"]; W, H = meta["w"], meta["h"]; tmp = tempfile.mkdtemp(prefix="lcut_")
     total = sum(b - a for a, b, _ in keep) or 1
     sel = "+".join(f"between(t,{a:.3f},{b:.3f})" for a, b, _ in keep)
@@ -253,17 +357,17 @@ def render(src, plan, meta, words, out, cb):
         fc += f"[{last}]ass=s.ass:fontsdir=fonts[vout]"
     else: fc += f"[{last}]null[vout]"
     open(os.path.join(tmp, "fc.txt"), "w", encoding="utf-8").write(fc)
-    cmd = [FF(), "-y", "-hide_banner", "-i", os.path.abspath(src), "-filter_complex_script", "fc.txt", "-map", "[vout]"]
-    if meta["audio"]: cmd += ["-map", "[aout]", "-c:a", "aac", "-b:a", "192k"]
-    cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-            "-progress", "pipe:1", "-nostats", os.path.abspath(out)]
-    log = open(os.path.join(tmp, "log.txt"), "w", encoding="utf-8", errors="ignore")
-    p = subprocess.Popen(cmd, cwd=tmp, stdout=subprocess.PIPE, stderr=log, text=True, creationflags=NOWIN)
-    for line in p.stdout:
-        if line.startswith("out_time_ms=") and line[12:].strip().isdigit(): cb(min(100, int(line[12:]) / 1e6 / total * 100))
-    p.wait(); log.close()
-    if p.returncode: raise RuntimeError("فشل التصدير:\n" + open(os.path.join(tmp, "log.txt"), encoding="utf-8", errors="ignore").read()[-500:])
+    nv = nvenc(); tries = [(nv, final), (False, False)] if (nv or final) else [(False, False)]   # كرت الشاشة أول، والمعالج احتياط
+    err = ""
+    for use_nv, hwdec in tries:
+        cmd = [FF(), "-y", "-hide_banner", "-nostdin", *(["-hwaccel", "auto"] if hwdec else []), "-i", os.path.abspath(src),
+               fc_opt(), "fc.txt", "-map", "[vout]"]
+        if meta["audio"]: cmd += ["-map", "[aout]", "-c:a", "aac", "-b:a", "192k" if final else "128k"]
+        cmd += [*venc(use_nv, final), "-movflags", "+faststart", "-progress", "pipe:1", "-nostats", os.path.abspath(out)]
+        ok, err = ff_run(cmd, total, cb, cwd=tmp)
+        if ok: shutil.rmtree(tmp, ignore_errors=True); return
     shutil.rmtree(tmp, ignore_errors=True)
+    raise RuntimeError("فشل التصدير:\n" + err)
 
 def fmt(t): t = int(t); return f"{t//3600}:{t%3600//60:02d}:{t%60:02d}" if t >= 3600 else f"{t//60}:{t%60:02d}"
 
@@ -280,7 +384,8 @@ class App:
         st = ttk.Style(); st.theme_use("clam")
         st.configure("TCombobox", fieldbackground=PANEL, background=PANEL, foreground=FG, arrowcolor=FG, bordercolor=PANEL)
         s.q = queue.Queue(); s.busy = False; s.plan = None; s.words = []; s.hist = []; s.dirty = False
-        s.wready = threading.Event(); s.werr = None; s.claude_ok = False; s.logging = False
+        s.wready = threading.Event(); s.werr = None; s.claude_ok = False; s.logging = False; s.checked = threading.Event()
+        s.prev = None; s.need_prev = False
         top = tk.Frame(r, bg=BG); top.pack(fill="x", padx=18, pady=(14, 0)); s.top = top
         tk.Label(top, text="◆ " + APP, font=("Segoe UI Semibold", 16), fg=FG, bg=BG).pack(side="right")
         tk.Label(top, text=f"v{VERSION}", font=("Segoe UI", 8), fg=MUT, bg=BG).pack(side="right", padx=6)
@@ -325,7 +430,7 @@ class App:
 
     def boot(s):
         threading.Thread(target=s.check_update, daemon=True).start()
-        s.claude_ok = claude_logged(); s.ui(s.set_login)
+        s.claude_ok = claude_logged(); s.checked.set(); s.ui(s.set_login)
         try:
             if not FROZEN and missing(HEAVY):
                 s.ui(s.set_status, "⬇ أنزّل محرك السماع بالخلفية (مرة وحدة بس، ياخذ كم دقيقة)... تقدر ترفع مقطعك عادي")
@@ -425,7 +530,7 @@ class App:
 
     def start(s, path):
         if s.busy: return
-        if not s.claude_ok:
+        if s.checked.is_set() and not s.claude_ok and not s.logging:    # لو لسا يتأكد من كلود نبدأ السماع وننتظره بعدين
             messagebox.showinfo(APP, "سجّل دخول كلود أول (مرة وحدة بس) وبعدها ارفع المقطع 👌"); s.login(); return
         s.src = path; s.out = os.path.splitext(path)[0] + "_LegendCut.mp4"; s.hist = []
         s.busy = True; s.switch(s.page_work); threading.Thread(target=s.pipeline, daemon=True).start()
@@ -434,38 +539,64 @@ class App:
         st = os.stat(s.src); return os.path.join(HOME, hashlib.md5(f"{s.src}|{st.st_size}|{st.st_mtime}".encode()).hexdigest() + ".json")
     def save(s): json.dump({"words": s.words, "plan": s.plan}, open(s.proj(), "w", encoding="utf-8"), ensure_ascii=False)
 
+    def proxy_job(s):
+        try:
+            os.makedirs(os.path.join(HOME, "proxies"), exist_ok=True)
+            dst = os.path.join(HOME, "proxies", os.path.basename(s.proj())[:-5] + ".mp4")
+            s.proxy = make_proxy(s.src, s.meta, dst, lambda p: setattr(s, "pp", p)); s.pmeta = probe(s.proxy)
+            keep_recent(os.path.join(HOME, "proxies"), 5)
+        except Exception as e:                  # ما ضبطت؟ نعاين من الأصلي بدقة صغيرة
+            s.proxy = None; w, h = prox_dims(s.meta); s.pmeta = dict(s.meta, w=w, h=h); s.perr = str(e)
+        finally: s.proxy_ev.set()
+
     def pipeline(s):
         try:
             s.meta = probe(s.src); d = {}
+            s.proxy = None; s.pp = 0; s.perr = None; s.proxy_ev = threading.Event()
+            threading.Thread(target=s.proxy_job, daemon=True).start()   # نسخة المعاينة تتجهز بنفس الوقت
             if os.path.exists(s.proj()): d = json.load(open(s.proj(), encoding="utf-8"))   # يكمل مشروعك من وين وقفت
             if "words" in d: s.words = d["words"]
             elif s.meta["audio"]:
                 if not s.wready.is_set(): s.prog("⬇ أكمّل تنزيل محرك السماع...", 1, "مرة وحدة بس، بعدها يبدأ على طول"); s.wready.wait()
                 if s.werr: raise RuntimeError(s.werr)
                 s.prog("🎧 أسمع المقطع وأفرّغه...", 2, "أول مرة ياخذ وقت أكثر (ينزل نموذج السماع)")
-                s.words = transcribe(s.src, s.wm.get(), lambda p: s.prog("🎧 أسمع المقطع وأفرّغه...", p * .4, f"{p}%"))
+                lbl = ["🎧 أسمع المقطع وأفرّغه..."]
+                def st(t): lbl[0] = t; s.prog(t, 2, "")
+                s.words = transcribe(s.src, s.wm.get(), lambda p: s.prog(lbl[0], 2 + p * .55, f"{p}%  •  نسخة المعاينة {int(s.pp)}%"), st)
             else: s.words = []
             s.plan = d.get("plan"); s.save()
             if not s.plan:
-                s.plan = auto_plan(s.words, s.meta["dur"], lambda i, n: s.prog("🧠 الذكاء الاصطناعي يمنتج...", 42 + 18 * i / n,
+                if not s.checked.is_set(): s.prog("… أتأكد من كلود", 58, ""); s.checked.wait()
+                while s.logging: time.sleep(1)
+                if not s.claude_ok:
+                    s.ui(s.login)
+                    raise RuntimeError("سجّل دخول كلود من الزر فوق، وبعدها ارفع نفس المقطع — السماع محفوظ وما راح يعيده")
+                s.plan = auto_plan(s.words, s.meta["dur"], lambda i, n: s.prog("🧠 الذكاء الاصطناعي يمنتج...", 58 + 40 * i / n,
                                    f"الجزء {i+1} من {n} • يقص الممل ويصمم الموشن"))
                 s.save()
-            s.do_render(lambda p: s.prog("🎬 أركّب المقطع والموشن جرافيك...", 60 + p * .4, f"{int(p)}%"))
-            s.ui(s.switch, s.page_edit)
+            # ما نصدّر الـ4K هنا: نفتح صفحة التعديل على طول والمعاينة الخفيفة تتجهز بالخلفية
+            s.need_prev = True; s.busy = False; s.ui(s.switch, s.page_edit)
         except Exception as e: s.ui(s.fail, str(e))
         finally: s.busy = False
 
-    def do_render(s, cb):
-        try: render(s.src, s.plan, s.meta, s.words, s.out, cb)
+    def do_render(s, cb, final=False):
+        if final: src, meta, out = s.src, s.meta, s.out                      # التصدير النهائي بالدقة الأصلية
+        else:                                                                 # المعاينة: من النسخة الخفيفة
+            if not s.proxy_ev.is_set():
+                while not s.proxy_ev.wait(.5): s.ui(s.set_status, f"⚙ أجهز نسخة خفيفة للمعاينة... {int(s.pp)}%")
+            os.makedirs(os.path.join(HOME, "previews"), exist_ok=True)
+            src, meta = s.proxy or s.src, s.pmeta
+            out = os.path.join(HOME, "previews", f"{os.path.basename(s.proj())[:-5]}_{int(time.time())}.mp4")  # اسم جديد كل مرة (لو المشغل فاتح القديم)
+        try: render(src, s.plan, meta, s.words, out, cb, final)
         except RuntimeError:
             global _ASS
             if not _ASS: raise
-            _ASS = False; render(s.src, s.plan, s.meta, s.words, s.out, cb)   # لو الكابشن عيّا، يكمل بدونه
-        s.dirty = False
+            _ASS = False; render(src, s.plan, meta, s.words, out, cb, final)   # لو الكابشن عيّا، يكمل بدونه
+        if not final: s.prev = out; keep_recent(os.path.join(HOME, "previews"), 3); s.dirty = False
 
     def fail(s, msg):
         messagebox.showerror(APP, msg)
-        s.switch(s.page_edit if s.plan and os.path.exists(getattr(s, "out", "")) else s.page_drop)
+        s.switch(s.page_edit if s.plan and getattr(s, "meta", None) else s.page_drop)
 
     # --- صفحة التعديل + المساعد
     def page_edit(s):
@@ -475,9 +606,10 @@ class App:
         tk.Label(left, text="✨ خلصت المونتاج", fg=FG, bg=BG, font=("Segoe UI Semibold", 18), anchor="e").pack(fill="x")
         s.info = tk.Label(left, fg=MUT, bg=BG, anchor="e", justify="right", wraplength=720); s.info.pack(fill="x", pady=(2, 12))
         row = tk.Frame(left, bg=BG); row.pack(fill="x")
-        s.btn(row, "▶ معاينة", lambda: os.startfile(s.out), True).pack(side="right")
-        s.rb = s.btn(row, "🔁 إعادة التصدير", s.rerender); s.rb.pack(side="right", padx=8)
-        s.btn(row, "📁 المجلد", lambda: subprocess.Popen(["explorer", "/select,", os.path.abspath(s.out)])).pack(side="right")
+        s.btn(row, "▶ معاينة", s.preview, True).pack(side="right")
+        s.rb = s.btn(row, "🔁 حدّث المعاينة", s.rerender); s.rb.pack(side="right", padx=8)
+        s.btn(row, "⬇ تصدير نهائي", s.export, True).pack(side="right")
+        s.btn(row, "📁 المجلد", s.open_folder).pack(side="right", padx=8)
         s.btn(row, "＋ مقطع جديد", lambda: s.switch(s.page_drop)).pack(side="left")
         s.capv = tk.BooleanVar(value=s.plan.get("captions", True))
         tk.Checkbutton(row, text="كابشن متحرك", variable=s.capv, command=s.cap_toggle, bg=BG, fg=FG, selectcolor=PANEL,
@@ -498,6 +630,7 @@ class App:
         s.ent.bind("<Return>", lambda e: s.send()); s.chat.pack(fill="both", expand=True)
         s.say(s.plan.get("reply") or "خلصت! قولي وش تبي أعدل: أشيل جزء، أضيف عنوان، أغير اللون، زوم أكثر...", "ai")
         s.refresh()
+        if s.need_prev: s.need_prev = False; s.rerender()
 
     def segs(s):
         out, t, dur = [], 0, s.meta["dur"]
@@ -534,19 +667,39 @@ class App:
         tot = sum(b - a for a, b, _ in s.plan["keep"]); cuts = sum(1 for x in s.segs() if not x[2])
         s.info.config(text=f"الأصلي {fmt(s.meta['dur'])}  ←  بعد المونتاج {fmt(tot)}  •  {cuts} قصّة  •  "
                            f"{sum(z for *_, z in s.plan['keep'])} زوم  •  {len(s.plan.get('titles', []))} عنوان متحرك"
-                           + ("  •  ⚠ فيه تعديلات ما تصدرت" if s.dirty else ""))
+                           + ("  •  ⚠ فيه تعديلات ما تطبقت على المعاينة" if s.dirty else ""))
         s.draw_tl()
 
     def rerender(s, after=None):
         if s.busy: return
-        s.busy = True; s.set_status("🎬 أصدّر النسخة الجديدة...")
+        s.busy = True; s.set_status("🎬 أجهز المعاينة...")
         def job():
             try:
-                s.do_render(lambda p: s.ui(s.set_status, f"🎬 أصدّر النسخة الجديدة... {int(p)}%"))
-                s.ui(s.set_status, "✓ تصدرت — اضغط معاينة"); s.ui(s.refresh); s.ui(lambda: s.rb.config(bg=PANEL, fg=FG))
+                s.do_render(lambda p: s.ui(s.set_status, f"🎬 أجهز المعاينة... {int(p)}%"))
+                s.ui(s.set_status, "✓ المعاينة جاهزة — اضغط ▶ معاينة، ولما يعجبك اضغط ⬇ تصدير نهائي"); s.ui(s.refresh)
+                s.ui(lambda: s.rb.config(bg=PANEL, fg=FG))
             except Exception as e: s.ui(messagebox.showerror, APP, str(e))
             finally: s.busy = False
         threading.Thread(target=job, daemon=True).start()
+
+    def preview(s):
+        if s.prev and os.path.exists(s.prev): os.startfile(s.prev)
+        else: s.set_status("المعاينة لسا تتجهز... لحظات")
+
+    def export(s):                              # الدقة الأصلية (4K مثلاً) — كرت الشاشة يفك ويرمّز لو موجود
+        if s.busy: return
+        s.busy = True; s.set_status("⬇ أصدّر بالدقة الأصلية...")
+        def job():
+            try:
+                t0 = time.time(); s.do_render(lambda p: s.ui(s.set_status, f"⬇ أصدّر بالدقة الأصلية... {int(p)}%"), final=True)
+                s.ui(s.set_status, f"✓ تصدّر: {os.path.basename(s.out)}  ({fmt(time.time() - t0)})"); s.ui(s.open_folder)
+            except Exception as e: s.ui(messagebox.showerror, APP, str(e))
+            finally: s.busy = False
+        threading.Thread(target=job, daemon=True).start()
+
+    def open_folder(s):
+        f = s.out if os.path.exists(s.out) else s.src
+        subprocess.Popen(["explorer", "/select,", os.path.abspath(f)])
 
     def say(s, msg, tag):
         s.chat.config(state="normal"); s.chat.insert("end", ("انت: " if tag == "me" else "Legend: ") + msg + "\n", tag)
@@ -568,8 +721,8 @@ class App:
             s.ui(s.say, reply, "ai")
             if changed:
                 s.ui(lambda: s.capv.set(s.plan.get("captions", True))); s.ui(s.refresh)
-                s.do_render(lambda x: s.ui(s.set_status, f"🎬 أطبّق التعديل... {int(x)}%"))
-                s.ui(s.set_status, "✓ تعدّل المقطع — اضغط معاينة"); s.ui(s.refresh)
+                s.do_render(lambda x: s.ui(s.set_status, f"🎬 أطبّق التعديل على المعاينة... {int(x)}%"))
+                s.ui(s.set_status, "✓ تعدّل المقطع — اضغط ▶ معاينة"); s.ui(s.refresh)
             else: s.ui(s.set_status, "")
         except Exception as e: s.ui(s.say, f"صار خطأ: {e}", "ai"); s.ui(s.set_status, "")
         finally: s.busy = False
@@ -587,12 +740,17 @@ def selftest():                                               # يشتغل وق�
         plan = {"keep": clean([[0, 2, 0], [3, 5, 1]], m["dur"]), "titles": [{"text": "تجربة", "at": 0.2, "dur": 1}], "captions": True}
         render(v, plan, m, [[0.3, 0.8, "هلا"]], o, lambda p: None)
         if probe(o)["dur"] < 3: raise RuntimeError("render length wrong")
+        log.write(f"nvenc={nvenc()}\n"); px = make_proxy(v, m, os.path.join(d, "px.mp4"), lambda p: None); pm = probe(px)
+        render(px, plan, pm, [[0.3, 0.8, "هلا"]], os.path.join(d, "pv.mp4"), lambda p: None, final=False)
+        if probe(os.path.join(d, "pv.mp4"))["dur"] < 3: raise RuntimeError("preview length wrong")
+        log.write("proxy+preview ok\n")
         log.write("render ok\nALL OK\n"); log.close(); sys.exit(0)
     except SystemExit: raise
     except Exception as e:
         import traceback; log.write(traceback.format_exc()); log.close(); sys.exit(1)
 
 if __name__ == "__main__":
+    if "--cudacheck" in sys.argv: cudacheck(sys.argv[sys.argv.index("--cudacheck") + 1])
     if "--selftest" in sys.argv: selftest()
     if os.name == "nt":
         try: import ctypes; ctypes.windll.shcore.SetProcessDpiAwareness(1)
